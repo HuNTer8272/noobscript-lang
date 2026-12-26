@@ -10,10 +10,23 @@ import { NoobError } from '../errors';
 // These are the "standard library" — built-ins that aren't
 // written in NoobScript itself, just plain TS.
 
-function createGlobals(): Environment {
+function createGlobals(readLine: RuntimeIO['input']): Environment {
     const globals = new Environment();
-    const native = (name: string, arity: number, fn: (args: any[]) => any) =>
-        globals.define(name, new NativeFunction(arity, fn, name), true);
+    const native = (name: string, arity: number, fn: (args: any[]) => any, optionalArgs = 0) =>
+        globals.define(name, new NativeFunction(arity, fn, name, optionalArgs), true);
+
+    const expectNumber = (fn: string, val: any): number => {
+        if (typeof val !== 'number') throw new Error(`${fn}() expects a number, got '${stringify(val)}'.`);
+        return val;
+    };
+    const expectString = (fn: string, val: any): string => {
+        if (typeof val !== 'string') throw new Error(`${fn}() expects a string, got '${stringify(val)}'.`);
+        return val;
+    };
+    const expectArray = (fn: string, val: any): any[] => {
+        if (!Array.isArray(val)) throw new Error(`${fn}() expects an array, got '${stringify(val)}'.`);
+        return val;
+    };
 
     native('clock', 0, () => Date.now() / 1000);
 
@@ -40,6 +53,28 @@ function createGlobals(): Environment {
         return n;
     });
 
+    // ── arrays ──
+    native('push', 2, ([arr, val]) => expectArray('push', arr).push(val)); // returns the new length
+    native('pop', 1, ([arr]) => {
+        const items = expectArray('pop', arr);
+        if (items.length === 0) throw new Error("pop() can't take from an empty array.");
+        return items.pop();
+    });
+
+    // ── math ──
+    native('floor', 1, ([val]) => Math.floor(expectNumber('floor', val)));
+    native('abs', 1, ([val]) => Math.abs(expectNumber('abs', val)));
+
+    // ── strings ──
+    native('upper', 1, ([val]) => expectString('upper', val).toUpperCase());
+    native('lower', 1, ([val]) => expectString('lower', val).toLowerCase());
+
+    // input() / input("prompt"): one line of text, or nihil at end of input.
+    native('input', 0, ([prompt]) => {
+        if (readLine === undefined) throw new Error("input() isn't available here.");
+        return readLine(prompt === undefined ? '' : stringify(prompt));
+    }, 1);
+
     return globals;
 }
 
@@ -50,14 +85,17 @@ function createGlobals(): Environment {
 export interface RuntimeIO {
     out?: (text: string) => void; // program output (`chat`)
     err?: (text: string) => void; // error reports
+    // Backs input(): shows the prompt and returns one line, or null at end of input.
+    // Left out, input() is a runtime error (e.g. in the REPL, which owns stdin).
+    input?: (prompt: string) => string | null;
 }
 
 export class Runtime {
     private readonly interpreter: Interpreter;
     private readonly err: (text: string) => void;
 
-    constructor({ out = console.log, err = console.error }: RuntimeIO = {}) {
-        this.interpreter = new Interpreter(createGlobals(), out);
+    constructor({ out = console.log, err = console.error, input }: RuntimeIO = {}) {
+        this.interpreter = new Interpreter(createGlobals(input), out);
         this.err = err;
     }
 

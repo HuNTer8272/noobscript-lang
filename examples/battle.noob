@@ -1,0 +1,48 @@
+// A tiny turn-based battle. Shows guilds, arrays, rank, try/catch,
+// respawn, += / ++ and input().
+// Run with: noob examples/battle.noob
+
+guild Fighter { name, hp, attack }
+
+vibe hero = spawn Fighter(input("Name your hero: "), 30, 6);
+skillcheck (hero.name == nihil || hero.name == "") hero.name = "Noob";
+
+vibe enemies = [
+    spawn Fighter("Slime", 8, 2),
+    spawn Fighter("Goblin", 14, 4),
+    spawn Fighter("Dragon", 25, 7),
+];
+
+vibe kills = 0;
+
+farm (vibe i = 0; i < len(enemies); i++) {
+    vibe enemy = enemies[i];
+    chat("A wild " + enemy.name + " appears! (" + enemy.hp + " hp)");
+
+    grind (enemy.hp > 0 && hero.hp > 0) {
+        vibe roll = rng(1, 6);
+        rank (roll) {
+            1 => { chat("  " + hero.name + " whiffs."); respawn; }
+            6 => enemy.hp -= hero.attack * 2;
+            skillissue => enemy.hp -= hero.attack;
+        }
+        skillcheck (enemy.hp <= 0) ragequit;
+        hero.hp -= enemy.attack;
+    }
+
+    skillcheck (hero.hp <= 0) {
+        chat(hero.name + " got rekt by the " + enemy.name + ". gg");
+        ragequit;
+    }
+    kills++;
+    chat("  " + enemy.name + " down! " + hero.name + " has " + hero.hp + " hp left.");
+}
+
+chat("Final score: " + kills + "/" + len(enemies));
+
+// Reading past the end of an array is a runtime error you can catch.
+try {
+    chat(enemies[kills].name + " was the one that got away.");
+} catch (e) {
+    chat("Flawless run!");
+}

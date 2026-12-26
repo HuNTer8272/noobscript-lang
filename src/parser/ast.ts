@@ -7,9 +7,15 @@ export type Expr =
     | LogicalExpr
     | UnaryExpr
     | LiteralExpr
+    | ArrayExpr
     | VariableExpr
     | AssignExpr
     | CallExpr
+    | GetExpr
+    | SetExpr
+    | IndexExpr
+    | IndexSetExpr
+    | SpawnExpr
     | GroupingExpr;
 
 export interface BinaryExpr {
@@ -37,13 +43,26 @@ export interface LiteralExpr {
     value: string | number | boolean | null;
 }
 
+export interface ArrayExpr {
+    kind: 'Array'; // ["sword", "potion"]
+    elements: Expr[];
+}
+
+// Shared by every assignment form (x = 1, p.hp = 1, a[0] = 1).
+// For `x += 1` / `x++`, `operator` is the arithmetic operator to apply
+// to the old value; `postfix` makes the expression yield the old value (x++).
+export interface Compound {
+    operator?: Token;
+    postfix?: boolean;
+}
+
 export interface VariableExpr {
     kind: 'Variable';
     name: Token;
     depth?: number; // set by the resolver; undefined means global
 }
 
-export interface AssignExpr {
+export interface AssignExpr extends Compound {
     kind: 'Assign';
     name: Token;
     value: Expr;
@@ -55,6 +74,41 @@ export interface CallExpr {
     callee: Expr;
     args: Expr[];
     paren: Token; // for error reporting (line info)
+}
+
+export interface GetExpr {
+    kind: 'Get'; // player.hp
+    object: Expr;
+    name: Token;
+}
+
+export interface SetExpr extends Compound {
+    kind: 'Set'; // player.hp = 50
+    object: Expr;
+    name: Token;
+    value: Expr;
+}
+
+export interface IndexExpr {
+    kind: 'Index'; // loot[0]
+    object: Expr;
+    index: Expr;
+    bracket: Token; // for error reporting (line info)
+}
+
+export interface IndexSetExpr extends Compound {
+    kind: 'IndexSet'; // loot[0] = "shield"
+    object: Expr;
+    index: Expr;
+    bracket: Token;
+    value: Expr;
+}
+
+export interface SpawnExpr {
+    kind: 'Spawn'; // spawn Player("Ana", 100)
+    keyword: Token;
+    guild: VariableExpr;
+    args: Expr[];
 }
 
 export interface GroupingExpr {
@@ -73,8 +127,12 @@ export type Stmt =
     | WhileStmt
     | ForStmt
     | FunctionDeclStmt
+    | GuildDeclStmt
     | ReturnStmt
-    | BreakStmt;
+    | BreakStmt
+    | ContinueStmt
+    | TryStmt
+    | RankStmt;
 
 export interface VarDeclStmt {
     kind: 'VarDecl';
@@ -129,6 +187,12 @@ export interface FunctionDeclStmt {
     body: Stmt[];
 }
 
+export interface GuildDeclStmt {
+    kind: 'GuildDecl'; // guild Player { name, hp }  (a struct: fixed named fields)
+    name: Token;
+    fields: Token[];
+}
+
 export interface ReturnStmt {
     kind: 'Return'; // gg
     keyword: Token;
@@ -138,4 +202,31 @@ export interface ReturnStmt {
 export interface BreakStmt {
     kind: 'Break'; // ragequit
     keyword: Token;
+}
+
+export interface ContinueStmt {
+    kind: 'Continue'; // respawn
+    keyword: Token;
+}
+
+// try { ... } catch (err) { ... } finally { ... }
+// Each body always runs in its own scope; catch binds the error message.
+export interface TryStmt {
+    kind: 'Try';
+    body: Stmt[];
+    catchParam: Token | null;
+    catchBody: Stmt[] | null;
+    finallyBody: Stmt[] | null;
+}
+
+// rank (x) { 1 => ...; 2, 3 => ...; skillissue => ...; }
+export interface RankArm {
+    patterns: Expr[] | null; // null for the skillissue (default) arm
+    body: Stmt;
+}
+
+export interface RankStmt {
+    kind: 'Rank';
+    subject: Expr;
+    arms: RankArm[];
 }

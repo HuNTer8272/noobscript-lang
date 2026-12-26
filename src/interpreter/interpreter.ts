@@ -1,28 +1,46 @@
 import { TokenType, Token } from '../lexer/token';
 import {
-    Expr, Stmt,
-    BinaryExpr, LogicalExpr, UnaryExpr, CallExpr,
-    WhileStmt, ForStmt, FunctionDeclStmt
+    Expr, Stmt, Compound,
+    BinaryExpr, LogicalExpr, UnaryExpr, CallExpr, SpawnExpr,
+    SetExpr, IndexExpr, IndexSetExpr,
+    WhileStmt, ForStmt, FunctionDeclStmt, TryStmt, RankStmt
 } from '../parser/ast';
 import { Environment } from './environment';
 import { RuntimeError } from '../errors';
 import { NoobCallable } from './callable';
 
 // ── Control-flow signals ─────────────────────
-// execute() returns how a statement finished. `gg` (return) and
-// `ragequit` (break) propagate up as plain return values, which is much
-// cheaper than throwing exceptions to unwind the stack.
+// execute() returns how a statement finished. `gg` (return), `ragequit`
+// (break) and `respawn` (continue) propagate up as plain return values,
+// which is much cheaper than throwing exceptions to unwind the stack.
 
 const enum Signal {
     Normal,
     Break,
+    Continue,
     Return, // value is stashed in Interpreter.returnValue
 }
 
 // ── Values ───────────────────────────────────
 
-export function stringify(value: any): string {
+// `seen` guards against arrays/guild members that contain themselves.
+export function stringify(value: any, seen = new Set<object>()): string {
     if (value === null || value === undefined) return 'nihil';
+
+    if (Array.isArray(value) || value instanceof NoobInstance) {
+        if (seen.has(value)) return '...';
+        seen.add(value);
+        try {
+            if (Array.isArray(value)) {
+                return '[' + value.map((v) => stringify(v, seen)).join(', ') + ']';
+            }
+            const fields = [...value.fields].map(([k, v]) => `${k}: ${stringify(v, seen)}`);
+            return `${value.guild.name} { ${fields.join(', ')} }`;
+        } finally {
+            seen.delete(value);
+        }
+    }
+
     return String(value);
 }
 
@@ -64,6 +82,32 @@ class NoobFunction extends NoobCallable {
 
     toString(): string {
         return `<queue ${this.declaration.name.value}>`;
+    }
+}
+
+// ── Guilds (structs) ─────────────────────────
+
+export class NoobGuild {
+    constructor(
+        public readonly name: string,
+        public readonly fields: string[]
+    ) {}
+
+    toString(): string {
+        return `<guild ${this.name}>`;
+    }
+}
+
+export class NoobInstance {
+    // Insertion order = declaration order, so printing is stable.
+    public readonly fields = new Map<string, any>();
+
+    constructor(public readonly guild: NoobGuild, values: any[]) {
+        guild.fields.forEach((field, i) => this.fields.set(field, values[i]));
+    }
+
+    toString(): string {
+        return stringify(this);
     }
 }
 
@@ -125,11 +169,24 @@ export class Interpreter {
             case 'FunctionDecl':
                 this.environment.define(stmt.name.value, new NoobFunction(stmt, this.environment), false);
                 return Signal.Normal;
+            case 'GuildDecl':
+                this.environment.define(
+                    stmt.name.value,
+                    new NoobGuild(stmt.name.value, stmt.fields.map((f) => f.value)),
+                    false
+                );
+                return Signal.Normal;
             case 'Return':
                 this.returnValue = stmt.value !== null ? this.evaluate(stmt.value) : null;
                 return Signal.Return;
             case 'Break':
                 return Signal.Break;
+            case 'Continue':
+                return Signal.Continue;
+            case 'Try':
+                return this.execTry(stmt);
+            case 'Rank':
+                return this.execRank(stmt);
         }
     }
 
@@ -152,6 +209,7 @@ export class Interpreter {
         }
     }
 
+    // `respawn` (Continue) needs no special case: the loop just moves on.
     private execWhile(stmt: WhileStmt): Signal {
         while (isTruthy(this.evaluate(stmt.condition))) {
             const signal = this.execute(stmt.body);
@@ -180,6 +238,39 @@ export class Interpreter {
         }
     }
 
+    // Only NoobScript runtime errors are catchable; interpreter bugs and
+    // stack overflows still propagate. The catch variable holds the message.
+    private execTry(stmt: TryStmt): Signal {
+        try {
+            return this.executeBlock(stmt.body, new Environment(this.environment));
+        } catch (err) {
+            if (!(err instanceof RuntimeError) || stmt.catchBody === null) throw err;
+            const env = new Environment(this.environment);
+            if (stmt.catchParam !== null) env.define(stmt.catchParam.value, err.message, false);
+            return this.executeBlock(stmt.catchBody, env);
+        } finally {
+            if (stmt.finallyBody !== null) {
+                // Calls inside finally reuse returnValue, so keep a pending `gg` value safe.
+                const pending = this.returnValue;
+                const signal = this.executeBlock(stmt.finallyBody, new Environment(this.environment));
+                // A gg/ragequit/respawn inside finally wins, like in JS.
+                if (signal !== Signal.Normal) return signal; // eslint-disable-line no-unsafe-finally
+                this.returnValue = pending;
+            }
+        }
+    }
+
+    // Runs the first arm with a pattern equal (==) to the subject; no fallthrough.
+    private execRank(stmt: RankStmt): Signal {
+        const subject = this.evaluate(stmt.subject);
+        for (const arm of stmt.arms) {
+            if (arm.patterns === null || arm.patterns.some((p) => this.evaluate(p) === subject)) {
+                return this.execute(arm.body);
+            }
+        }
+        return Signal.Normal;
+    }
+
     // ── Expression evaluation ────────────────
 
     private evaluate(expr: Expr): any {
@@ -188,15 +279,20 @@ export class Interpreter {
                 return expr.value;
             case 'Grouping':
                 return this.evaluate(expr.expression);
+            case 'Array':
+                return expr.elements.map((el) => this.evaluate(el));
             case 'Variable':
                 return expr.depth === undefined
                     ? this.globals.get(expr.name)
                     : this.environment.getAt(expr.depth, expr.name);
             case 'Assign': {
-                const value = this.evaluate(expr.value);
-                if (expr.depth === undefined) this.globals.assign(expr.name, value);
-                else this.environment.assignAt(expr.depth, expr.name, value);
-                return value;
+                const read = () => expr.depth === undefined
+                    ? this.globals.get(expr.name)
+                    : this.environment.getAt(expr.depth, expr.name);
+                const [stored, result] = this.assignedValue(expr, expr.value, read);
+                if (expr.depth === undefined) this.globals.assign(expr.name, stored);
+                else this.environment.assignAt(expr.depth, expr.name, stored);
+                return result;
             }
             case 'Logical':
                 return this.evalLogical(expr);
@@ -206,7 +302,32 @@ export class Interpreter {
                 return this.evalBinary(expr);
             case 'Call':
                 return this.evalCall(expr);
+            case 'Get': {
+                const member = this.memberOf(this.evaluate(expr.object), expr.name);
+                return member.fields.get(expr.name.value);
+            }
+            case 'Set':
+                return this.evalSet(expr);
+            case 'Index':
+                return this.evalIndex(expr);
+            case 'IndexSet':
+                return this.evalIndexSet(expr);
+            case 'Spawn':
+                return this.evalSpawn(expr);
         }
+    }
+
+    // For `=`, stores the new value. For `+=` and friends, reads the old value
+    // first, then applies the operator. Returns [value to store, expression result];
+    // they differ only for postfix `x++`, which yields the old value.
+    private assignedValue(expr: Compound, value: Expr, read: () => any): [any, any] {
+        if (expr.operator === undefined) {
+            const v = this.evaluate(value);
+            return [v, v];
+        }
+        const old = read();
+        const stored = this.applyBinary(expr.operator, old, this.evaluate(value));
+        return [stored, expr.postfix ? old : stored];
     }
 
     // Short-circuits and returns the deciding operand, like JS.
@@ -237,8 +358,10 @@ export class Interpreter {
     private evalBinary(expr: BinaryExpr): any {
         const left = this.evaluate(expr.left);
         const right = this.evaluate(expr.right);
-        const op = expr.operator;
+        return this.applyBinary(expr.operator, left, right);
+    }
 
+    private applyBinary(op: Token, left: any, right: any): any {
         switch (op.type) {
             case TokenType.PLUS:
                 // supports both number addition and string concatenation
@@ -246,7 +369,7 @@ export class Interpreter {
                 if (typeof left === 'string' || typeof right === 'string') {
                     return stringify(left) + stringify(right);
                 }
-                throw new RuntimeError(op, `Operands of '+' must be numbers or strings.`);
+                throw new RuntimeError(op, `Operands of '${op.value}' must be numbers or strings.`);
 
             case TokenType.MINUS:
                 this.checkNumberOperands(op, left, right);
@@ -276,6 +399,7 @@ export class Interpreter {
                 this.checkNumberOperands(op, left, right);
                 return left <= right;
 
+            // Arrays and guild members compare by identity.
             case TokenType.EQUAL_EQUAL:
                 return left === right;
             case TokenType.BANG_EQUAL:
@@ -288,23 +412,99 @@ export class Interpreter {
     private evalCall(expr: CallExpr): any {
         const callee = this.evaluate(expr.callee);
 
+        if (callee instanceof NoobGuild) {
+            throw new RuntimeError(
+                expr.paren,
+                `Use 'spawn ${callee.name}(...)' to create a ${callee.name}.`
+            );
+        }
         if (!(callee instanceof NoobCallable)) {
             throw new RuntimeError(expr.paren, `Can only call functions (queue), got '${stringify(callee)}'.`);
         }
 
-        if (expr.args.length !== callee.arity) {
-            throw new RuntimeError(
-                expr.paren,
-                `${callee} expected ${callee.arity} arguments but got ${expr.args.length}.`
-            );
+        const count = expr.args.length;
+        if (count < callee.arity || count > callee.maxArity) {
+            const expected = callee.arity === callee.maxArity
+                ? `${callee.arity}`
+                : `${callee.arity} to ${callee.maxArity}`;
+            throw new RuntimeError(expr.paren, `${callee} expected ${expected} arguments but got ${count}.`);
         }
 
-        const args = new Array(expr.args.length);
-        for (let i = 0; i < args.length; i++) {
+        const args = new Array(count);
+        for (let i = 0; i < count; i++) {
             args[i] = this.evaluate(expr.args[i]);
         }
 
         return callee.call(this, args, expr.paren);
+    }
+
+    // ── Guild members ───────────────────────
+
+    // Guilds have a fixed set of fields, so a typo like `p.hpp` is an error
+    // instead of silently creating a new field.
+    private memberOf(object: any, name: Token): NoobInstance {
+        if (!(object instanceof NoobInstance)) {
+            throw new RuntimeError(name, `Only guild members have fields, got '${stringify(object)}'.`);
+        }
+        if (!object.fields.has(name.value)) {
+            throw new RuntimeError(name, `Guild '${object.guild.name}' has no field '${name.value}'.`);
+        }
+        return object;
+    }
+
+    private evalSet(expr: SetExpr): any {
+        const member = this.memberOf(this.evaluate(expr.object), expr.name);
+        const field = expr.name.value;
+        const [stored, result] = this.assignedValue(expr, expr.value, () => member.fields.get(field));
+        member.fields.set(field, stored);
+        return result;
+    }
+
+    private evalSpawn(expr: SpawnExpr): NoobInstance {
+        const guild = this.evaluate(expr.guild);
+        if (!(guild instanceof NoobGuild)) {
+            throw new RuntimeError(expr.guild.name, `'${expr.guild.name.value}' is not a guild.`);
+        }
+        if (expr.args.length !== guild.fields.length) {
+            throw new RuntimeError(
+                expr.keyword,
+                `Guild '${guild.name}' has ${guild.fields.length} fields but spawn got ${expr.args.length} values.`
+            );
+        }
+        return new NoobInstance(guild, expr.args.map((arg) => this.evaluate(arg)));
+    }
+
+    // ── Arrays ──────────────────────────────
+
+    // Strings can be indexed too (read-only), giving one character.
+    private evalIndex(expr: IndexExpr): any {
+        const target = this.evaluate(expr.object);
+        if (!Array.isArray(target) && typeof target !== 'string') {
+            throw new RuntimeError(expr.bracket, `Can only index arrays and strings, got '${stringify(target)}'.`);
+        }
+        return target[this.checkIndex(expr.bracket, target, this.evaluate(expr.index))];
+    }
+
+    private evalIndexSet(expr: IndexSetExpr): any {
+        const target = this.evaluate(expr.object);
+        if (!Array.isArray(target)) {
+            const what = typeof target === 'string' ? "strings can't be changed" : `got '${stringify(target)}'`;
+            throw new RuntimeError(expr.bracket, `Can only assign into arrays, ${what}.`);
+        }
+        const i = this.checkIndex(expr.bracket, target, this.evaluate(expr.index));
+        const [stored, result] = this.assignedValue(expr, expr.value, () => target[i]);
+        target[i] = stored;
+        return result;
+    }
+
+    private checkIndex(bracket: Token, target: any[] | string, index: any): number {
+        if (!Number.isInteger(index)) {
+            throw new RuntimeError(bracket, `Index must be a whole number, got '${stringify(index)}'.`);
+        }
+        if (index < 0 || index >= target.length) {
+            throw new RuntimeError(bracket, `Index ${index} is out of bounds (length ${target.length}).`);
+        }
+        return index;
     }
 
     // ── Helpers ───────────────────────────────

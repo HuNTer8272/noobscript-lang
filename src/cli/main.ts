@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /// <reference types="node" />
-import { readFileSync } from "fs";
+import { readFileSync, readSync, writeSync } from "fs";
 import { createInterface } from "readline";
 import { Worker, isMainThread, workerData } from "worker_threads";
 import { Runtime } from "../runtime/runtime";
@@ -26,6 +26,42 @@ function runFileInWorker(path: string) {
     });
 }
 
+// Worker threads forward console output to the main thread asynchronously,
+// so an input() prompt could appear after the program already blocked on
+// stdin. Writing straight to the file descriptors keeps everything in order.
+function writeAll(fd: number, text: string) {
+    const buf = Buffer.from(text, "utf8");
+    let offset = 0;
+    while (offset < buf.length) {
+        try {
+            offset += writeSync(fd, buf, offset);
+        } catch (err: any) {
+            if (err.code !== "EAGAIN") throw err; // non-blocking pipe is full: retry
+        }
+    }
+}
+
+// Reads one line from stdin synchronously (input() must block). Returns null at end of input.
+function readLineSync(): string | null {
+    const bytes: number[] = [];
+    const byte = Buffer.alloc(1);
+    const decode = () => Buffer.from(bytes).toString("utf8").replace(/\r$/, "");
+
+    for (;;) {
+        let n: number;
+        try {
+            n = readSync(0, byte, 0, 1, null);
+        } catch (err: any) {
+            if (err.code === "EAGAIN") continue; // non-blocking stdin with no data yet
+            if (err.code !== "EOF") throw err;
+            n = 0;
+        }
+        if (n === 0) return bytes.length > 0 ? decode() : null;
+        if (byte[0] === 0x0a) return decode();
+        bytes.push(byte[0]);
+    }
+}
+
 function runFile(path: string) {
     let source: string;
     try {
@@ -40,7 +76,15 @@ function runFile(path: string) {
     if (source.charCodeAt(0) === 0xfeff) source = source.slice(1);
 
     // Use exitCode instead of process.exit() so piped output gets flushed.
-    if (!new Runtime().run(source)) process.exitCode = 1;
+    const runtime = new Runtime({
+        out: (text) => writeAll(1, text + "\n"),
+        err: (text) => writeAll(2, text + "\n"),
+        input: (prompt) => {
+            writeAll(1, prompt);
+            return readLineSync();
+        },
+    });
+    if (!runtime.run(source)) process.exitCode = 1;
 }
 
 function runRepl() {

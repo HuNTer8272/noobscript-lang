@@ -136,25 +136,36 @@ export class Lexer {
             case ')': this.addToken(TokenType.RIGHT_PAREN); break;
             case '{': this.addToken(TokenType.LEFT_BRACE); break;
             case '}': this.addToken(TokenType.RIGHT_BRACE); break;
+            case '[': this.addToken(TokenType.LEFT_BRACKET); break;
+            case ']': this.addToken(TokenType.RIGHT_BRACKET); break;
             case ',': this.addToken(TokenType.COMMA); break;
             case '.': this.addToken(TokenType.DOT); break;
             case ';': this.addToken(TokenType.SEMICOLON); break;
-            case '+': this.addToken(TokenType.PLUS); break;
-            case '-': this.addToken(TokenType.MINUS); break;
-            case '*': this.addToken(TokenType.STAR); break;
-            case '%': this.addToken(TokenType.PERCENT); break;
+            case '+':
+                if (this.match('+')) this.addToken(TokenType.PLUS_PLUS);
+                else this.addToken(this.match('=') ? TokenType.PLUS_EQUAL : TokenType.PLUS);
+                break;
+            case '-':
+                if (this.match('-')) this.addToken(TokenType.MINUS_MINUS);
+                else this.addToken(this.match('=') ? TokenType.MINUS_EQUAL : TokenType.MINUS);
+                break;
+            case '*': this.addToken(this.match('=') ? TokenType.STAR_EQUAL : TokenType.STAR); break;
+            case '%': this.addToken(this.match('=') ? TokenType.PERCENT_EQUAL : TokenType.PERCENT); break;
 
             case '/':
                 if (this.match('/')) {
                     // line comment: consume till newline
                     while (this.peek() !== '\n' && !this.isAtEnd()) this.pos++;
                 } else {
-                    this.addToken(TokenType.SLASH);
+                    this.addToken(this.match('=') ? TokenType.SLASH_EQUAL : TokenType.SLASH);
                 }
                 break;
 
             // multi-char operators via lookahead
-            case '=': this.addToken(this.match('=') ? TokenType.EQUAL_EQUAL : TokenType.EQUAL); break;
+            case '=':
+                if (this.match('=')) this.addToken(TokenType.EQUAL_EQUAL);
+                else this.addToken(this.match('>') ? TokenType.ARROW : TokenType.EQUAL);
+                break;
             case '!': this.addToken(this.match('=') ? TokenType.BANG_EQUAL : TokenType.BANG); break;
             case '>': this.addToken(this.match('=') ? TokenType.GREATER_EQUAL : TokenType.GREATER); break;
             case '<': this.addToken(this.match('=') ? TokenType.LESS_EQUAL : TokenType.LESS); break;

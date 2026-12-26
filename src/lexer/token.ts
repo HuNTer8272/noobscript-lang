@@ -11,6 +11,7 @@ export enum TokenType {
   QUEUE,
   GG,
   RAGEQUIT,   // break
+  RESPAWN,    // continue
   CHAT,
   GUILD,
   SPAWN,
@@ -34,6 +35,15 @@ export enum TokenType {
   SLASH,
   PERCENT,
 
+  // compound assignment / increment
+  PLUS_EQUAL,
+  MINUS_EQUAL,
+  STAR_EQUAL,
+  SLASH_EQUAL,
+  PERCENT_EQUAL,
+  PLUS_PLUS,
+  MINUS_MINUS,
+
   EQUAL_EQUAL,
   BANG,
   BANG_EQUAL,
@@ -51,7 +61,10 @@ export enum TokenType {
   RIGHT_PAREN,
   LEFT_BRACE,
   RIGHT_BRACE,
+  LEFT_BRACKET,
+  RIGHT_BRACKET,
 
+  ARROW,      // => in rank arms
   COMMA,
   DOT,
   SEMICOLON,
@@ -83,6 +96,7 @@ export const KEYWORDS: ReadonlyMap<string, TokenType> = new Map([
   ['queue', TokenType.QUEUE],
   ['gg', TokenType.GG],
   ['ragequit', TokenType.RAGEQUIT],
+  ['respawn', TokenType.RESPAWN],
 
   ['chat', TokenType.CHAT],
 

@@ -9,12 +9,12 @@ import { Expr, Stmt, FunctionDeclStmt, VariableExpr, AssignExpr } from '../parse
 //    (this also makes closures capture the variable that was visible
 //    where they were written, not whatever is visible when called);
 //  - catches mistakes before any code runs: `gg` outside a queue,
-//    `ragequit` outside a loop, reading a variable in its own initializer.
+//    `ragequit`/`respawn` outside a loop, reading a variable in its own initializer.
 //
 // Each scope pushed here must line up 1:1 with an Environment the
 // interpreter creates at runtime.
 
-const isDeclaration = (stmt: Stmt) => stmt.kind === 'VarDecl' || stmt.kind === 'FunctionDecl';
+const isDeclaration = (stmt: Stmt) => stmt.kind === 'VarDecl' || stmt.kind === 'FunctionDecl' || stmt.kind === 'GuildDecl';
 
 export class Resolver {
     public readonly errors: NoobError[] = [];
@@ -82,6 +82,25 @@ export class Resolver {
                 this.resolveFunction(stmt);
                 break;
 
+            case 'GuildDecl':
+                this.declare(stmt.name);
+                this.define(stmt.name);
+                break;
+
+            case 'Try':
+                this.resolveScoped(stmt.body);
+                if (stmt.catchBody !== null) this.resolveScoped(stmt.catchBody, stmt.catchParam);
+                if (stmt.finallyBody !== null) this.resolveScoped(stmt.finallyBody);
+                break;
+
+            case 'Rank':
+                this.resolveExpr(stmt.subject);
+                for (const arm of stmt.arms) {
+                    if (arm.patterns !== null) for (const p of arm.patterns) this.resolveExpr(p);
+                    this.resolveStmt(arm.body);
+                }
+                break;
+
             case 'Return':
                 if (!this.inFunction) {
                     this.error(stmt.keyword, "Can't use 'gg' (return) outside of a queue (function).");
@@ -94,7 +113,25 @@ export class Resolver {
                     this.error(stmt.keyword, "Can't use 'ragequit' (break) outside of a loop.");
                 }
                 break;
+
+            case 'Continue':
+                if (this.loopDepth === 0) {
+                    this.error(stmt.keyword, "Can't use 'respawn' (continue) outside of a loop.");
+                }
+                break;
         }
+    }
+
+    // A body that always gets its own scope at runtime (try/catch/finally),
+    // optionally with one pre-bound name (the catch variable).
+    private resolveScoped(statements: Stmt[], binding: Token | null = null) {
+        this.beginScope();
+        if (binding !== null) {
+            this.declare(binding);
+            this.define(binding);
+        }
+        this.resolve(statements);
+        this.endScope();
     }
 
     private resolveLoopBody(body: Stmt) {
@@ -151,6 +188,29 @@ export class Resolver {
                 break;
             case 'Call':
                 this.resolveExpr(expr.callee);
+                for (const arg of expr.args) this.resolveExpr(arg);
+                break;
+            case 'Array':
+                for (const el of expr.elements) this.resolveExpr(el);
+                break;
+            case 'Get':
+                this.resolveExpr(expr.object);
+                break;
+            case 'Set':
+                this.resolveExpr(expr.value);
+                this.resolveExpr(expr.object);
+                break;
+            case 'Index':
+                this.resolveExpr(expr.object);
+                this.resolveExpr(expr.index);
+                break;
+            case 'IndexSet':
+                this.resolveExpr(expr.value);
+                this.resolveExpr(expr.object);
+                this.resolveExpr(expr.index);
+                break;
+            case 'Spawn':
+                this.resolveExpr(expr.guild);
                 for (const arg of expr.args) this.resolveExpr(arg);
                 break;
             case 'Literal':

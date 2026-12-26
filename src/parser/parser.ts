@@ -3,16 +3,19 @@ import { NoobError } from '../errors';
 import {
     Expr, Stmt,
     VarDeclStmt, PrintStmt, ExpressionStmt, IfStmt, WhileStmt, ForStmt,
-    FunctionDeclStmt, ReturnStmt, BreakStmt, CallExpr
+    FunctionDeclStmt, GuildDeclStmt, ReturnStmt, BreakStmt, ContinueStmt,
+    TryStmt, RankStmt, RankArm, CallExpr
 } from './ast';
 
 class ParseError extends Error {}
 
-// Keywords that are lexed but not implemented yet — give a clear message
-// instead of a confusing "Expected expression".
-const RESERVED = new Set([
-    TokenType.RANK, TokenType.GUILD, TokenType.SPAWN,
-    TokenType.TRY, TokenType.CATCH, TokenType.FINALLY,
+// `x += 1` applies the matching arithmetic operator to the old value.
+const COMPOUND_OPS = new Map<TokenType, { type: TokenType; value: string }>([
+    [TokenType.PLUS_EQUAL, { type: TokenType.PLUS, value: '+=' }],
+    [TokenType.MINUS_EQUAL, { type: TokenType.MINUS, value: '-=' }],
+    [TokenType.STAR_EQUAL, { type: TokenType.STAR, value: '*=' }],
+    [TokenType.SLASH_EQUAL, { type: TokenType.SLASH, value: '/=' }],
+    [TokenType.PERCENT_EQUAL, { type: TokenType.PERCENT, value: '%=' }],
 ]);
 
 export class Parser {
@@ -89,11 +92,15 @@ export class Parser {
                 case TokenType.VIBE:
                 case TokenType.LOCKEDIN:
                 case TokenType.QUEUE:
+                case TokenType.GUILD:
                 case TokenType.SKILLCHECK:
                 case TokenType.GRIND:
                 case TokenType.FARM:
                 case TokenType.GG:
                 case TokenType.RAGEQUIT:
+                case TokenType.RESPAWN:
+                case TokenType.TRY:
+                case TokenType.RANK:
                 case TokenType.CHAT:
                     return;
             }
@@ -108,6 +115,7 @@ export class Parser {
         try {
             if (this.match(TokenType.VIBE, TokenType.LOCKEDIN)) return this.varDeclaration();
             if (this.match(TokenType.QUEUE)) return this.functionDeclaration();
+            if (this.match(TokenType.GUILD)) return this.guildDeclaration();
             return this.statement();
         } catch (err) {
             if (!(err instanceof ParseError)) throw err;
@@ -149,6 +157,25 @@ export class Parser {
         return { kind: 'FunctionDecl', name, params, body };
     }
 
+    // guild Player { name, hp }
+    private guildDeclaration(): GuildDeclStmt {
+        const name = this.consume(TokenType.IDENTIFIER, "Expected guild name.");
+        this.consume(TokenType.LEFT_BRACE, "Expected '{' before guild fields.");
+
+        const fields: Token[] = [];
+        while (!this.check(TokenType.RIGHT_BRACE) && !this.isAtEnd()) {
+            const field = this.consume(TokenType.IDENTIFIER, "Expected field name.");
+            if (fields.some((f) => f.value === field.value)) {
+                this.error(field, `Duplicate field '${field.value}' in guild '${name.value}'.`);
+            }
+            fields.push(field);
+            if (!this.match(TokenType.COMMA)) break; // trailing comma is fine
+        }
+        this.consume(TokenType.RIGHT_BRACE, "Expected '}' after guild fields.");
+
+        return { kind: 'GuildDecl', name, fields };
+    }
+
     // ── Statements ────────────────────────────
 
     private statement(): Stmt {
@@ -159,10 +186,9 @@ export class Parser {
         if (this.match(TokenType.FARM)) return this.forStatement();
         if (this.match(TokenType.GG)) return this.returnStatement();
         if (this.match(TokenType.RAGEQUIT)) return this.breakStatement();
-
-        if (RESERVED.has(this.peek().type)) {
-            throw this.error(this.peek(), `'${this.peek().value}' is reserved but not supported yet.`);
-        }
+        if (this.match(TokenType.RESPAWN)) return this.continueStatement();
+        if (this.match(TokenType.TRY)) return this.tryStatement();
+        if (this.match(TokenType.RANK)) return this.rankStatement();
 
         return this.expressionStatement();
     }
@@ -261,6 +287,71 @@ export class Parser {
         return { kind: 'Break', keyword };
     }
 
+    private continueStatement(): ContinueStmt {
+        const keyword = this.previous();
+        this.consume(TokenType.SEMICOLON, "Expected ';' after respawn (continue).");
+        return { kind: 'Continue', keyword };
+    }
+
+    // try { ... } catch (err) { ... } finally { ... }  — catch and finally are each optional, but not both
+    private tryStatement(): TryStmt {
+        const keyword = this.previous();
+        this.consume(TokenType.LEFT_BRACE, "Expected '{' after 'try'.");
+        const body = this.block();
+
+        let catchParam: Token | null = null;
+        let catchBody: Stmt[] | null = null;
+        if (this.match(TokenType.CATCH)) {
+            if (this.match(TokenType.LEFT_PAREN)) {
+                catchParam = this.consume(TokenType.IDENTIFIER, "Expected error variable name.");
+                this.consume(TokenType.RIGHT_PAREN, "Expected ')' after error variable.");
+            }
+            this.consume(TokenType.LEFT_BRACE, "Expected '{' after 'catch'.");
+            catchBody = this.block();
+        }
+
+        let finallyBody: Stmt[] | null = null;
+        if (this.match(TokenType.FINALLY)) {
+            this.consume(TokenType.LEFT_BRACE, "Expected '{' after 'finally'.");
+            finallyBody = this.block();
+        }
+
+        if (catchBody === null && finallyBody === null) {
+            throw this.error(keyword, "A 'try' needs a 'catch' or 'finally' block.");
+        }
+        return { kind: 'Try', body, catchParam, catchBody, finallyBody };
+    }
+
+    // rank (x) { 1 => stmt  2, 3 => { ... }  skillissue => stmt }
+    // The first matching arm runs; there is no fallthrough.
+    private rankStatement(): RankStmt {
+        this.consume(TokenType.LEFT_PAREN, "Expected '(' after 'rank'.");
+        const subject = this.expression();
+        this.consume(TokenType.RIGHT_PAREN, "Expected ')' after rank value.");
+        this.consume(TokenType.LEFT_BRACE, "Expected '{' before rank arms.");
+
+        const arms: RankArm[] = [];
+        let sawDefault = false;
+        while (!this.check(TokenType.RIGHT_BRACE) && !this.isAtEnd()) {
+            let patterns: Expr[] | null = null;
+            if (this.match(TokenType.SKILLISSUE)) {
+                if (sawDefault) this.error(this.previous(), "A rank can only have one 'skillissue' arm.");
+                sawDefault = true;
+            } else {
+                if (sawDefault) this.error(this.peek(), "The 'skillissue' arm must come last.");
+                patterns = [];
+                do {
+                    patterns.push(this.expression());
+                } while (this.match(TokenType.COMMA));
+            }
+            this.consume(TokenType.ARROW, "Expected '=>' after rank value.");
+            arms.push({ patterns, body: this.statement() });
+        }
+        this.consume(TokenType.RIGHT_BRACE, "Expected '}' after rank arms.");
+
+        return { kind: 'Rank', subject, arms };
+    }
+
     private expressionStatement(): ExpressionStmt {
         const expr = this.expression();
         this.consume(TokenType.SEMICOLON, "Expected ';' after expression.");
@@ -277,19 +368,33 @@ export class Parser {
     private assignment(): Expr {
         const expr = this.or();
 
-        if (this.match(TokenType.EQUAL)) {
-            const equals = this.previous();
+        const compound = COMPOUND_OPS.get(this.peek().type);
+        if (this.check(TokenType.EQUAL) || compound !== undefined) {
+            const equals = this.advance();
             const value = this.assignment(); // right-associative
-
-            if (expr.kind === 'Variable') {
-                return { kind: 'Assign', name: expr.name, value };
-            }
-
-            // Report but don't unwind: the parser isn't confused, just the target is wrong.
-            this.error(equals, "Invalid assignment target.");
+            const operator = compound && { ...compound, line: equals.line };
+            return this.makeAssignment(expr, value, equals, operator);
         }
 
         return expr;
+    }
+
+    // Turns `target = value` into the right node for the kind of target.
+    private makeAssignment(target: Expr, value: Expr, at: Token, operator?: Token, postfix?: boolean): Expr {
+        switch (target.kind) {
+            case 'Variable':
+                return { kind: 'Assign', name: target.name, value, operator, postfix };
+            case 'Get':
+                return { kind: 'Set', object: target.object, name: target.name, value, operator, postfix };
+            case 'Index':
+                return {
+                    kind: 'IndexSet', object: target.object, index: target.index,
+                    bracket: target.bracket, value, operator, postfix,
+                };
+        }
+        // Report but don't unwind: the parser isn't confused, just the target is wrong.
+        this.error(at, "Invalid assignment target.");
+        return target;
     }
 
     private or(): Expr {
@@ -349,27 +454,57 @@ export class Parser {
             const right = this.unary();
             return { kind: 'Unary', operator, right };
         }
-        return this.call();
+        return this.postfix();
+    }
+
+    // x++ / x--: adds or subtracts 1 and yields the old value
+    private postfix(): Expr {
+        const expr = this.call();
+        if (this.match(TokenType.PLUS_PLUS, TokenType.MINUS_MINUS)) {
+            const op = this.previous();
+            const operator: Token = {
+                type: op.type === TokenType.PLUS_PLUS ? TokenType.PLUS : TokenType.MINUS,
+                value: op.value,
+                line: op.line,
+            };
+            return this.makeAssignment(expr, { kind: 'Literal', value: 1 }, op, operator, true);
+        }
+        return expr;
     }
 
     private call(): Expr {
         let expr = this.primary();
 
-        while (this.match(TokenType.LEFT_PAREN)) {
-            expr = this.finishCall(expr);
+        while (true) {
+            if (this.match(TokenType.LEFT_PAREN)) {
+                expr = this.finishCall(expr);
+            } else if (this.match(TokenType.DOT)) {
+                const name = this.consume(TokenType.IDENTIFIER, "Expected field name after '.'.");
+                expr = { kind: 'Get', object: expr, name };
+            } else if (this.match(TokenType.LEFT_BRACKET)) {
+                const bracket = this.previous();
+                const index = this.expression();
+                this.consume(TokenType.RIGHT_BRACKET, "Expected ']' after index.");
+                expr = { kind: 'Index', object: expr, index, bracket };
+            } else {
+                return expr;
+            }
         }
+    }
 
-        return expr;
+    // Comma-separated expressions up to `close`; a trailing comma is allowed when `trailing` is set.
+    private list(close: TokenType, trailing: boolean): Expr[] {
+        const items: Expr[] = [];
+        if (this.check(close)) return items;
+        do {
+            if (trailing && this.check(close)) break;
+            items.push(this.expression());
+        } while (this.match(TokenType.COMMA));
+        return items;
     }
 
     private finishCall(callee: Expr): CallExpr {
-        const args: Expr[] = [];
-        if (!this.check(TokenType.RIGHT_PAREN)) {
-            do {
-                args.push(this.expression());
-            } while (this.match(TokenType.COMMA));
-        }
-
+        const args = this.list(TokenType.RIGHT_PAREN, false);
         const paren = this.consume(TokenType.RIGHT_PAREN, "Expected ')' after arguments.");
         return { kind: 'Call', callee, args, paren };
     }
@@ -378,6 +513,20 @@ export class Parser {
         if (this.match(TokenType.TRUE)) return { kind: 'Literal', value: true };
         if (this.match(TokenType.FALSE)) return { kind: 'Literal', value: false };
         if (this.match(TokenType.NULL)) return { kind: 'Literal', value: null };
+        if (this.match(TokenType.LEFT_BRACKET)) {
+            const elements = this.list(TokenType.RIGHT_BRACKET, true);
+            this.consume(TokenType.RIGHT_BRACKET, "Expected ']' after array elements.");
+            return { kind: 'Array', elements };
+        }
+        if (this.match(TokenType.SPAWN)) {
+            // spawn Player("Ana", 100)
+            const keyword = this.previous();
+            const name = this.consume(TokenType.IDENTIFIER, "Expected guild name after 'spawn'.");
+            this.consume(TokenType.LEFT_PAREN, "Expected '(' after guild name.");
+            const args = this.list(TokenType.RIGHT_PAREN, false);
+            this.consume(TokenType.RIGHT_PAREN, "Expected ')' after arguments.");
+            return { kind: 'Spawn', keyword, guild: { kind: 'Variable', name }, args };
+        }
         if (this.match(TokenType.NUMBER)) {
             return { kind: 'Literal', value: Number(this.previous().value) };
         }
